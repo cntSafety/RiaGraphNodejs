@@ -591,3 +591,141 @@ describe("Database close", function () {
     assert.isTrue(testDb._isClosed);
   });
 });
+
+// cntSafety/RiaGraph#342: close() used to drop only the database's own reference to the
+// native database. Its connections and query results kept it alive with its files open, a
+// Database opened again on the same path in the same process shared the files with it, and when
+// the old native database was finally destroyed, its close-time checkpoint rotated away the WAL
+// the new one had committed to: the commit was lost and the next CHECKPOINT panicked.
+describe("Database close with live connections", function () {
+  const newDbPath = async () => {
+    const tmpDbPath = await new Promise((resolve, reject) => {
+      tmp.dir({ unsafeCleanup: true }, (err, path, _) => {
+        if (err) {
+          return reject(err);
+        }
+        return resolve(path);
+      });
+    });
+    return path.join(tmpDbPath, "db.lbdb");
+  };
+
+  const one = async (conn, query) => {
+    const result = await conn.query(query);
+    const rows = await result.getAll();
+    result.close();
+    return rows.length ? Object.values(rows[0])[0] : null;
+  };
+
+  const setup = async (dbPath) => {
+    const db = new riag.Database(dbPath, 1 << 28);
+    const conns = [0, 1, 2].map(() => new riag.Connection(db));
+    await conns[0].query("CREATE NODE TABLE T(id INT64, v INT64, PRIMARY KEY (id))");
+    await conns[0].query("UNWIND range(1, 10) AS i CREATE (:T {id: i, v: i})");
+    await conns[1].init();
+    return { db, conns };
+  };
+
+  const assertDatabaseClosed = async (call) => {
+    try {
+      await call();
+    } catch (e) {
+      assert.include(e.message, "Database is closed.");
+      return;
+    }
+    assert.fail("No error thrown on a closed database.");
+  };
+
+  it("should keep a commit on a reopened database when the old connections go later", async function () {
+    const dbPath = await newDbPath();
+    const { db, conns } = await setup(dbPath);
+    const oldResult = await conns[1].query("MATCH (n:T) RETURN n.id");
+    await db.close();
+    const db2 = new riag.Database(dbPath, 1 << 28);
+    const w = new riag.Connection(db2);
+    await w.query("BEGIN TRANSACTION");
+    await w.query("MATCH (n:T {id: 6}) SET n.v = 600");
+    await w.query("COMMIT");
+    // The old connections and their result go only now.
+    for (const c of conns) {
+      await c.close();
+    }
+    oldResult.close();
+    await w.query("CHECKPOINT");
+    assert.equal(await one(w, "MATCH (n:T {id: 6}) RETURN n.v"), 600);
+    await w.close();
+    await db2.close();
+    const db3 = new riag.Database(dbPath, 1 << 28);
+    const c3 = new riag.Connection(db3);
+    assert.equal(await one(c3, "MATCH (n:T {id: 6}) RETURN n.v"), 600);
+    await db3.close();
+  });
+
+  it("should make connections, results and statements of a closed database throw", async function () {
+    const dbPath = await newDbPath();
+    const { db, conns } = await setup(dbPath);
+    const result = await conns[0].query("MATCH (n:T) RETURN n.id ORDER BY n.id");
+    const statement = await conns[2].prepare("MATCH (n:T) RETURN count(*)");
+    assert.isTrue(statement.isSuccess());
+    db.closeSync();
+    const db2 = new riag.Database(dbPath, 1 << 28);
+    await one(new riag.Connection(db2), "MATCH (n:T {id: 1}) SET n.v = 100 RETURN n.v");
+    await assertDatabaseClosed(() => conns[0].query("RETURN 1"));
+    await assertDatabaseClosed(() => conns[1].querySync("RETURN 1"));
+    await assertDatabaseClosed(() => conns[2].execute(statement));
+    await assertDatabaseClosed(() => result.hasNext());
+    await assertDatabaseClosed(() => result.getNext());
+    await assertDatabaseClosed(() => result.getNextSync());
+    await assertDatabaseClosed(() => new riag.Connection(db).query("RETURN 1"));
+    assert.isFalse(statement.isSuccess());
+    // Closing them again is a no-op, in any order.
+    for (let i = 0; i < 2; i++) {
+      result.close();
+      for (const c of conns) {
+        await c.close();
+        c.closeSync();
+      }
+      await db.close();
+      db.closeSync();
+    }
+    assert.equal(await one(new riag.Connection(db2), "MATCH (n:T {id: 1}) RETURN n.v"), 100);
+    await db2.close();
+  });
+
+  it("should release the file lock while connections are still referenced", async function () {
+    if (process.platform === "win32") {
+      this._runnable.title += " (skipped: not implemented on Windows)";
+      this.skip();
+    }
+    const dbPath = await newDbPath();
+    const { db, conns } = await setup(dbPath);
+    const result = await conns[0].query("MATCH (n:T) RETURN n.id");
+    await db.close();
+    const subProcessResult = await openDatabaseOnSubprocess(dbPath);
+    assert.equal(subProcessResult.code, 0, subProcessResult.stderr);
+    assert.include(subProcessResult.stdout, "Database initialized.");
+    assert.exists(conns);
+    assert.exists(result);
+  });
+
+  it("should wait for a query in flight, and refuse closeSync() while it runs", async function () {
+    const dbPath = await newDbPath();
+    const { db, conns } = await setup(dbPath);
+    const running = conns[1].query(
+      "WITH range(1, 8000) AS r UNWIND r AS x UNWIND r AS y RETURN sum(x * y)"
+    );
+    // Let the query reach the engine.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.throws(() => db.closeSync(), "in progress");
+    const closing = db.close();
+    await assertDatabaseClosed(() => conns[0].query("RETURN 1"));
+    const result = await running;
+    const rows = await result.getAll().catch((e) => e);
+    await closing;
+    assert.isTrue(db._isClosed);
+    assert.isTrue(Array.isArray(rows) || rows.message.includes("Database is closed."));
+    const db2 = new riag.Database(dbPath, 1 << 28);
+    assert.equal(await one(new riag.Connection(db2), "MATCH (n:T) RETURN count(*)"), 10);
+    await db2.close();
+  });
+});

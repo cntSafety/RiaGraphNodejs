@@ -2,6 +2,7 @@
 
 #include "binder/bound_statement_result.h"
 #include "main/riag.h"
+#include "node_database.h"
 #include "node_util.h"
 #include "planner/operator/logical_plan.h"
 #include "processor/result/factorized_table.h"
@@ -21,11 +22,17 @@ class NodeQueryResult : public Napi::ObjectWrap<NodeQueryResult> {
 public:
     static Napi::Object Init(Napi::Env env, Napi::Object exports);
     static Napi::Object NewInstance(Napi::Env env, std::unique_ptr<QueryResult> queryResult,
-        std::shared_ptr<Connection> connection, std::shared_ptr<Database> database);
+        std::shared_ptr<Connection> connection, std::shared_ptr<Database> database,
+        std::shared_ptr<NodeDatabaseHandle> handle);
     explicit NodeQueryResult(const Napi::CallbackInfo& info);
     void AdoptQueryResult(std::unique_ptr<QueryResult> queryResult,
         std::shared_ptr<Connection> connection, std::shared_ptr<Database> database);
     std::unique_ptr<QueryResult> DetachNextQueryResult();
+    // Registers the result with its database, so that closing the database destroys it. Call on
+    // the main thread.
+    void AttachTo(std::shared_ptr<NodeDatabaseHandle> handle);
+    // Called by the database's close(): the result is unusable afterwards.
+    void ReleaseNative();
     ~NodeQueryResult() override;
 
 private:
@@ -59,6 +66,7 @@ private:
     std::shared_ptr<Database> database = nullptr;
     std::unique_ptr<std::vector<std::string>> columnNames = nullptr;
     std::atomic<uint32_t> activeAsyncUses = 0;
+    std::shared_ptr<NodeDatabaseHandle> handle;
 };
 
 enum GetColumnMetadataType { DATA_TYPE, NAME };
@@ -67,7 +75,8 @@ class NodeQueryResultGetColumnMetadataAsyncWorker : public Napi::AsyncWorker {
 public:
     NodeQueryResultGetColumnMetadataAsyncWorker(Napi::Function& callback,
         NodeQueryResult* nodeQueryResult, GetColumnMetadataType type)
-        : AsyncWorker(callback), nodeQueryResult(nodeQueryResult), type(type) {
+        : AsyncWorker(callback), nodeQueryResult(nodeQueryResult), type(type),
+          inFlight(nodeQueryResult->handle) {
         nodeQueryResult->AcquireAsyncUse();
         nodeQueryResult->Ref();
     }
@@ -111,13 +120,15 @@ public:
 private:
     NodeQueryResult* nodeQueryResult;
     GetColumnMetadataType type;
+    NodeOperationInFlight inFlight;
     std::vector<std::string> result;
 };
 
 class NodeQueryResultGetNextAsyncWorker : public Napi::AsyncWorker {
 public:
     NodeQueryResultGetNextAsyncWorker(Napi::Function& callback, NodeQueryResult* nodeQueryResult)
-        : AsyncWorker(callback), nodeQueryResult(nodeQueryResult) {
+        : AsyncWorker(callback), nodeQueryResult(nodeQueryResult),
+          inFlight(nodeQueryResult->handle) {
         nodeQueryResult->AcquireAsyncUse();
         nodeQueryResult->Ref();
     }
@@ -172,13 +183,15 @@ public:
 private:
     NodeQueryResult* nodeQueryResult;
     std::shared_ptr<FlatTuple> cppTuple;
+    NodeOperationInFlight inFlight;
 };
 
 class NodeQueryResultGetNextQueryResultAsyncWorker : public Napi::AsyncWorker {
 public:
     NodeQueryResultGetNextQueryResultAsyncWorker(
         Napi::Function& callback, NodeQueryResult* currentQueryResult)
-        : AsyncWorker(callback), currQueryResult(currentQueryResult) {
+        : AsyncWorker(callback), currQueryResult(currentQueryResult),
+          inFlight(currentQueryResult->handle) {
         currQueryResult->AcquireAsyncUse();
         currQueryResult->Ref();
     }
@@ -209,8 +222,8 @@ public:
         }
         auto connection = currQueryResult->connection;
         auto database = currQueryResult->database;
-        auto nextQueryResult = NodeQueryResult::NewInstance(
-            env, std::move(nextOwnedResult), std::move(connection), std::move(database));
+        auto nextQueryResult = NodeQueryResult::NewInstance(env, std::move(nextOwnedResult),
+            std::move(connection), std::move(database), currQueryResult->handle);
         currQueryResult->ReleaseAsyncUse();
         currQueryResult->Unref();
         Callback().Call({env.Null(), nextQueryResult});
@@ -225,13 +238,15 @@ public:
 private:
     NodeQueryResult* currQueryResult;
     std::unique_ptr<QueryResult> nextOwnedResult;
+    NodeOperationInFlight inFlight;
 };
 
 class NodeQueryResultGetQuerySummaryAsyncWorker : public Napi::AsyncWorker {
 public:
     NodeQueryResultGetQuerySummaryAsyncWorker(Napi::Function& callback,
         NodeQueryResult* nodeQueryResult)
-        : AsyncWorker(callback), nodeQueryResult(nodeQueryResult) {
+        : AsyncWorker(callback), nodeQueryResult(nodeQueryResult),
+          inFlight(nodeQueryResult->handle) {
         nodeQueryResult->AcquireAsyncUse();
         nodeQueryResult->Ref();
     }
@@ -268,4 +283,5 @@ public:
 private:
     NodeQueryResult* nodeQueryResult;
     std::unordered_map<std::string, double> result;
+    NodeOperationInFlight inFlight;
 };

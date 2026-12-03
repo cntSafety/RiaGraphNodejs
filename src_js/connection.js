@@ -119,6 +119,9 @@ class Connection {
     if (this._isClosed) {
       throw new Error("Connection is closed.");
     }
+    if (this._database._isClosed) {
+      throw new Error("Database is closed.");
+    }
     await this.init();
     return this._connection;
   }
@@ -131,6 +134,9 @@ class Connection {
   _getConnectionSync() {
     if (this._isClosed) {
       throw new Error("Connection is closed.");
+    }
+    if (this._database._isClosed) {
+      throw new Error("Database is closed.");
     }
     this.initSync();
     return this._connection;

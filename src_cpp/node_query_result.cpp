@@ -38,11 +38,12 @@ Napi::Object NodeQueryResult::Init(Napi::Env env, Napi::Object exports) {
     return exports;
 }
 
-Napi::Object NodeQueryResult::NewInstance(
-    Napi::Env /*env*/, std::unique_ptr<QueryResult> queryResult,
-    std::shared_ptr<Connection> connection, std::shared_ptr<Database> database) {
+Napi::Object NodeQueryResult::NewInstance(Napi::Env /*env*/,
+    std::unique_ptr<QueryResult> queryResult, std::shared_ptr<Connection> connection,
+    std::shared_ptr<Database> database, std::shared_ptr<NodeDatabaseHandle> handle) {
     auto obj = constructor.New({});
     auto* nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(obj);
+    nodeQueryResult->AttachTo(std::move(handle));
     nodeQueryResult->AdoptQueryResult(
         std::move(queryResult), std::move(connection), std::move(database));
     return obj;
@@ -53,6 +54,26 @@ NodeQueryResult::NodeQueryResult(const Napi::CallbackInfo& info)
 
 NodeQueryResult::~NodeQueryResult() {
     this->Close();
+    if (handle != nullptr) {
+        handle->queryResults.erase(this);
+    }
+}
+
+void NodeQueryResult::AttachTo(std::shared_ptr<NodeDatabaseHandle> newHandle) {
+    if (handle == newHandle) {
+        return;
+    }
+    if (handle != nullptr) {
+        handle->queryResults.erase(this);
+    }
+    handle = std::move(newHandle);
+    if (handle != nullptr) {
+        handle->queryResults.insert(this);
+    }
+}
+
+void NodeQueryResult::ReleaseNative() {
+    Close();
 }
 
 void NodeQueryResult::AdoptQueryResult(
@@ -74,6 +95,8 @@ std::unique_ptr<QueryResult> NodeQueryResult::DetachNextQueryResult() {
 
 QueryResult& NodeQueryResult::GetQueryResult() const {
     if (ownedQueryResult == nullptr) {
+        // Released by the database's close().
+        ThrowIfDatabaseClosing(handle);
         throw std::runtime_error("Query result is closed.");
     }
     return *ownedQueryResult;
@@ -130,6 +153,10 @@ Napi::Value NodeQueryResult::GetNextQueryResultAsync(const Napi::CallbackInfo& i
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
     auto callback = info[0].As<Napi::Function>();
+    if (handle != nullptr && handle->closing) {
+        Napi::Error::New(env, "Database is closed.").ThrowAsJavaScriptException();
+        return env.Undefined();
+    }
     auto* asyncWorker = new NodeQueryResultGetNextQueryResultAsyncWorker(callback, this);
     asyncWorker->Queue();
     return info.Env().Undefined();
@@ -148,7 +175,7 @@ Napi::Value NodeQueryResult::GetNextQueryResultSync(const Napi::CallbackInfo& in
                 .ThrowAsJavaScriptException();
             return env.Undefined();
         }
-        return NewInstance(env, std::move(nextOwnedResult), connection, database);
+        return NewInstance(env, std::move(nextOwnedResult), connection, database, handle);
     } catch (const std::exception& exc) {
         Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
     }
@@ -170,6 +197,10 @@ Napi::Value NodeQueryResult::GetNextAsync(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
     auto callback = info[0].As<Napi::Function>();
+    if (handle != nullptr && handle->closing) {
+        Napi::Error::New(env, "Database is closed.").ThrowAsJavaScriptException();
+        return env.Undefined();
+    }
     auto* asyncWorker = new NodeQueryResultGetNextAsyncWorker(callback, this);
     asyncWorker->Queue();
     return info.Env().Undefined();
@@ -201,6 +232,10 @@ Napi::Value NodeQueryResult::GetColumnDataTypesAsync(const Napi::CallbackInfo& i
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
     auto callback = info[0].As<Napi::Function>();
+    if (handle != nullptr && handle->closing) {
+        Napi::Error::New(env, "Database is closed.").ThrowAsJavaScriptException();
+        return env.Undefined();
+    }
     auto* asyncWorker = new NodeQueryResultGetColumnMetadataAsyncWorker(callback, this,
         GetColumnMetadataType::DATA_TYPE);
     asyncWorker->Queue();
@@ -227,6 +262,10 @@ Napi::Value NodeQueryResult::GetColumnNamesAsync(const Napi::CallbackInfo& info)
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
     auto callback = info[0].As<Napi::Function>();
+    if (handle != nullptr && handle->closing) {
+        Napi::Error::New(env, "Database is closed.").ThrowAsJavaScriptException();
+        return env.Undefined();
+    }
     auto* asyncWorker = new NodeQueryResultGetColumnMetadataAsyncWorker(callback, this,
         GetColumnMetadataType::NAME);
     asyncWorker->Queue();
@@ -305,6 +344,10 @@ Napi::Value NodeQueryResult::GetQuerySummaryAsync(const Napi::CallbackInfo& info
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
     auto callback = info[0].As<Napi::Function>();
+    if (handle != nullptr && handle->closing) {
+        Napi::Error::New(env, "Database is closed.").ThrowAsJavaScriptException();
+        return env.Undefined();
+    }
     auto* asyncWorker = new NodeQueryResultGetQuerySummaryAsyncWorker(callback, this);
     asyncWorker->Queue();
     return info.Env().Undefined();

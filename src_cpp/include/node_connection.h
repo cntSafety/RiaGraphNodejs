@@ -22,7 +22,10 @@ class NodeConnection : public Napi::ObjectWrap<NodeConnection> {
 public:
     static Napi::Object Init(Napi::Env env, Napi::Object exports);
     explicit NodeConnection(const Napi::CallbackInfo& info);
-    ~NodeConnection() override = default;
+    ~NodeConnection() override;
+
+    // Called by the database's close(): the connection is unusable afterwards.
+    void ReleaseNative();
 
 private:
     Napi::Value InitAsync(const Napi::CallbackInfo& info);
@@ -40,16 +43,22 @@ private:
     Napi::Value CreateArrowRelTableSync(const Napi::CallbackInfo& info);
     Napi::Value DropArrowTableSync(const Napi::CallbackInfo& info);
     void Close(const Napi::CallbackInfo& info);
+    // The connection for a call; throws "Database is closed." or "Connection is closed.".
+    std::shared_ptr<Connection>& GetConnection();
+    // Registers the result with the database, so that closing the database destroys it.
+    void AttachQueryResult(NodeQueryResult* nodeQueryResult);
 
 private:
     std::shared_ptr<Database> database;
     std::shared_ptr<Connection> connection;
+    std::shared_ptr<NodeDatabaseHandle> handle;
 };
 
 class ConnectionInitAsyncWorker : public Napi::AsyncWorker {
 public:
     ConnectionInitAsyncWorker(Napi::Function& callback, NodeConnection* nodeConnection)
-        : Napi::AsyncWorker(callback), nodeConnection(nodeConnection) {}
+        : Napi::AsyncWorker(callback), nodeConnection(nodeConnection),
+          inFlight(nodeConnection->handle) {}
 
     ~ConnectionInitAsyncWorker() override = default;
 
@@ -67,6 +76,7 @@ public:
 
 private:
     NodeConnection* nodeConnection;
+    NodeOperationInFlight inFlight;
 };
 
 namespace riag {
@@ -75,13 +85,13 @@ namespace main {
 class ConnectionExecuteAsyncWorker : public Napi::AsyncWorker {
 public:
     ConnectionExecuteAsyncWorker(Napi::Function& callback, std::shared_ptr<Connection>& connection,
-        std::shared_ptr<Database>& database,
+        std::shared_ptr<Database>& database, std::shared_ptr<NodeDatabaseHandle> handle,
         std::shared_ptr<PreparedStatement> preparedStatement, NodeQueryResult* nodeQueryResult,
         std::unordered_map<std::string, std::unique_ptr<Value>> params,
         Napi::Value progressCallback)
         : Napi::AsyncWorker(callback), connection(connection), database(database),
-          preparedStatement(std::move(preparedStatement)), nodeQueryResult(nodeQueryResult),
-          params(std::move(params)) {
+          inFlight(std::move(handle)), preparedStatement(std::move(preparedStatement)),
+          nodeQueryResult(nodeQueryResult), params(std::move(params)) {
         if (progressCallback.IsFunction()) {
             this->progressCallback = Napi::ThreadSafeFunction::New(Env(),
                 progressCallback.As<Napi::Function>(), "ProgressCallback", 0, 1);
@@ -128,6 +138,7 @@ public:
 private:
     std::shared_ptr<Connection> connection;
     std::shared_ptr<Database> database;
+    NodeOperationInFlight inFlight;
     std::shared_ptr<PreparedStatement> preparedStatement;
     NodeQueryResult* nodeQueryResult;
     std::unordered_map<std::string, std::unique_ptr<Value>> params;
@@ -137,10 +148,11 @@ private:
 class ConnectionQueryAsyncWorker : public Napi::AsyncWorker {
 public:
     ConnectionQueryAsyncWorker(Napi::Function& callback, std::shared_ptr<Connection>& connection,
-        std::shared_ptr<Database>& database, std::string statement,
-        NodeQueryResult* nodeQueryResult, Napi::Value progressCallback)
+        std::shared_ptr<Database>& database, std::shared_ptr<NodeDatabaseHandle> handle,
+        std::string statement, NodeQueryResult* nodeQueryResult, Napi::Value progressCallback)
         : Napi::AsyncWorker(callback), connection(connection), database(database),
-          statement(std::move(statement)), nodeQueryResult(nodeQueryResult) {
+          inFlight(std::move(handle)), statement(std::move(statement)),
+          nodeQueryResult(nodeQueryResult) {
         if (progressCallback.IsFunction()) {
             this->progressCallback = Napi::ThreadSafeFunction::New(Env(),
                 progressCallback.As<Napi::Function>(), "ProgressCallback", 0, 1);
@@ -185,6 +197,7 @@ public:
 private:
     std::shared_ptr<Connection> connection;
     std::shared_ptr<Database> database;
+    NodeOperationInFlight inFlight;
     std::string statement;
     NodeQueryResult* nodeQueryResult;
     std::optional<Napi::ThreadSafeFunction> progressCallback;
@@ -194,9 +207,11 @@ class ConnectionQueryArrowAsyncWorker : public Napi::AsyncWorker {
 public:
     ConnectionQueryArrowAsyncWorker(Napi::Function& callback,
         std::shared_ptr<Connection>& connection, std::shared_ptr<Database>& database,
-        std::string statement, int64_t chunkSize, NodeQueryResult* nodeQueryResult)
+        std::shared_ptr<NodeDatabaseHandle> handle, std::string statement, int64_t chunkSize,
+        NodeQueryResult* nodeQueryResult)
         : Napi::AsyncWorker(callback), connection(connection), database(database),
-          statement(std::move(statement)), chunkSize(chunkSize), nodeQueryResult(nodeQueryResult) {}
+          inFlight(std::move(handle)), statement(std::move(statement)), chunkSize(chunkSize),
+          nodeQueryResult(nodeQueryResult) {}
 
     ~ConnectionQueryArrowAsyncWorker() override = default;
 
@@ -220,6 +235,7 @@ public:
 private:
     std::shared_ptr<Connection> connection;
     std::shared_ptr<Database> database;
+    NodeOperationInFlight inFlight;
     std::string statement;
     int64_t chunkSize;
     NodeQueryResult* nodeQueryResult;

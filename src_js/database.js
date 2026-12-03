@@ -72,6 +72,7 @@ class Database {
     );
     this._isInitialized = false;
     this._initPromise = null;
+    this._closePromise = null;
     this._isClosed = false;
   }
 
@@ -163,12 +164,30 @@ class Database {
   }
 
   /**
-   * Close the database.
+   * Close the database and release its files, so that it can be opened again,
+   * in this or another process, once the returned promise resolves.
+   *
+   * The connections, query results and prepared statements of the database are
+   * closed with it, also while they are still referenced: using them afterwards
+   * throws "Database is closed.". Queries and other operations already running
+   * on the database are waited for; new ones are refused from the call on.
    */
   async close() {
+    if (this._closePromise) {
+      return this._closePromise;
+    }
     if (this._isClosed) {
       return;
     }
+    this._closePromise = this._close();
+    try {
+      await this._closePromise;
+    } finally {
+      this._closePromise = null;
+    }
+  }
+
+  async _close() {
     if (!this._isInitialized) {
       if (this._initPromise) {
         // Database is initializing, wait for it to finish first.
@@ -181,17 +200,25 @@ class Database {
         return;
       }
     }
-    // Database is initialized, close it.
-    this._database.close();
-    delete this._database;
+    // Refuse new operations from here on, then wait for those in flight: the
+    // native close() returns false until none is left.
     this._isClosed = true;
+    while (!this._database.close(true)) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    delete this._database;
   }
 
   /**
-   * Close the database synchronously.
-   * @throws {Error} if there is an ongoing asynchronous initialization.
+   * Close the database synchronously and release its files. The connections,
+   * query results and prepared statements of the database are closed with it.
+   * @throws {Error} if there is an ongoing asynchronous initialization or
+   * close, or if a query or another operation on the database is in progress.
    */
   closeSync() {
+    if (this._closePromise) {
+      throw new Error("There is an ongoing asynchronous close. Please wait for it to finish.");
+    }
     if (this._isClosed) {
       return;
     }
@@ -205,7 +232,7 @@ class Database {
         return;
       }
     }
-    this._database.close();
+    this._database.close(false);
     delete this._database;
     this._isClosed = true;
   }

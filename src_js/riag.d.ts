@@ -172,13 +172,18 @@ export class Database {
     initSync(): void;
 
     /**
-     * Close the database and release resources.
-     * @returns Promise that resolves when database is closed
+     * Close the database and release resources. Its connections, query results
+     * and prepared statements are closed with it, also while still referenced;
+     * using them afterwards throws "Database is closed.". Operations already
+     * running on the database are waited for.
+     * @returns Promise that resolves when database is closed and its files are released
      */
     close(): Promise<void>;
 
     /**
-     * Close the database synchronously.
+     * Close the database synchronously. Its connections, query results and
+     * prepared statements are closed with it.
+     * @throws Error if a query or another operation on the database is in progress
      */
     closeSync(): void;
 

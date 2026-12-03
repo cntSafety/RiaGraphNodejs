@@ -122,15 +122,49 @@ NodeConnection::NodeConnection(const Napi::CallbackInfo& info)
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
     NodeDatabase* nodeDatabase = Napi::ObjectWrap<NodeDatabase>::Unwrap(info[0].As<Napi::Object>());
-    database = nodeDatabase->database;
+    handle = nodeDatabase->handle;
+    if (handle->closing) {
+        Napi::Error::New(env, "Database is closed.").ThrowAsJavaScriptException();
+        return;
+    }
+    database = handle->database;
+    handle->connections.insert(this);
+}
+
+NodeConnection::~NodeConnection() {
+    if (handle != nullptr) {
+        handle->connections.erase(this);
+    }
+}
+
+void NodeConnection::ReleaseNative() {
+    connection.reset();
+    database.reset();
+}
+
+std::shared_ptr<Connection>& NodeConnection::GetConnection() {
+    ThrowIfDatabaseClosing(handle);
+    if (connection == nullptr) {
+        throw std::runtime_error("Connection is closed.");
+    }
+    return connection;
+}
+
+void NodeConnection::AttachQueryResult(NodeQueryResult* nodeQueryResult) {
+    nodeQueryResult->AttachTo(handle);
 }
 
 Napi::Value NodeConnection::InitAsync(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
     auto callback = info[0].As<Napi::Function>();
-    auto* asyncWorker = new ConnectionInitAsyncWorker(callback, this);
-    asyncWorker->Queue();
+    try {
+        ThrowIfDatabaseClosing(handle);
+        auto* asyncWorker = new ConnectionInitAsyncWorker(callback, this);
+        asyncWorker->Queue();
+    } catch (const std::exception& exc) {
+        Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
+    }
     return info.Env().Undefined();
 }
 
@@ -146,6 +180,9 @@ Napi::Value NodeConnection::InitSync(const Napi::CallbackInfo& info) {
 }
 
 void NodeConnection::InitCppConnection() {
+    if (database == nullptr) {
+        throw std::runtime_error("Database is closed.");
+    }
     this->connection = std::make_shared<Connection>(database.get());
     ProgressBar::Get(*connection->getClientContext())
         ->setDisplay(std::make_shared<NodeProgressBarDisplay>());
@@ -156,7 +193,7 @@ void NodeConnection::SetMaxNumThreadForExec(const Napi::CallbackInfo& info) {
     Napi::HandleScope scope(env);
     size_t numThreads = info[0].ToNumber().Int64Value();
     try {
-        this->connection->setMaxNumThreadForExec(numThreads);
+        GetConnection()->setMaxNumThreadForExec(numThreads);
     } catch (const std::exception& exc) {
         Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
     }
@@ -167,7 +204,7 @@ void NodeConnection::SetQueryTimeout(const Napi::CallbackInfo& info) {
     Napi::HandleScope scope(env);
     size_t timeout = info[0].ToNumber().Int64Value();
     try {
-        this->connection->setQueryTimeOut(timeout);
+        GetConnection()->setQueryTimeOut(timeout);
     } catch (const std::exception& exc) {
         Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
     }
@@ -188,9 +225,12 @@ Napi::Value NodeConnection::ExecuteAsync(const Napi::CallbackInfo& info) {
     auto nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[1].As<Napi::Object>());
     auto callback = info[3].As<Napi::Function>();
     try {
+        auto& conn = GetConnection();
+        auto preparedStatement = nodePreparedStatement->GetPreparedStatement();
         auto params = Util::TransformParametersForExec(info[2].As<Napi::Array>());
-        auto asyncWorker = new ConnectionExecuteAsyncWorker(callback, connection, database,
-            nodePreparedStatement->preparedStatement, nodeQueryResult, std::move(params), info[4]);
+        AttachQueryResult(nodeQueryResult);
+        auto asyncWorker = new ConnectionExecuteAsyncWorker(callback, conn, database, handle,
+            std::move(preparedStatement), nodeQueryResult, std::move(params), info[4]);
         asyncWorker->Queue();
     } catch (const std::exception& exc) {
         Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
@@ -204,11 +244,13 @@ Napi::Value NodeConnection::QuerySync(const Napi::CallbackInfo& info) {
     auto statement = info[0].As<Napi::String>().Utf8Value();
     auto nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[1].As<Napi::Object>());
     try {
-        auto result = connection->query(statement);
+        auto& conn = GetConnection();
+        auto result = conn->query(statement);
         if (!result->isSuccess()) {
             Napi::Error::New(env, result->getErrorMessage()).ThrowAsJavaScriptException();
         }
-        nodeQueryResult->AdoptQueryResult(std::move(result), connection, database);
+        AttachQueryResult(nodeQueryResult);
+        nodeQueryResult->AdoptQueryResult(std::move(result), conn, database);
     } catch (const std::exception& exc) {
         Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
     }
@@ -222,13 +264,15 @@ Napi::Value NodeConnection::ExecuteSync(const Napi::CallbackInfo& info) {
         Napi::ObjectWrap<NodePreparedStatement>::Unwrap(info[0].As<Napi::Object>());
     auto nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[1].As<Napi::Object>());
     try {
+        auto& conn = GetConnection();
+        auto preparedStatement = nodePreparedStatement->GetPreparedStatement();
         auto params = Util::TransformParametersForExec(info[2].As<Napi::Array>());
-        auto result = connection->executeWithParams(nodePreparedStatement->preparedStatement.get(),
-            std::move(params));
+        auto result = conn->executeWithParams(preparedStatement.get(), std::move(params));
         if (!result->isSuccess()) {
             Napi::Error::New(env, result->getErrorMessage()).ThrowAsJavaScriptException();
         }
-        nodeQueryResult->AdoptQueryResult(std::move(result), connection, database);
+        AttachQueryResult(nodeQueryResult);
+        nodeQueryResult->AdoptQueryResult(std::move(result), conn, database);
     } catch (const std::exception& exc) {
         Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
     }
@@ -241,9 +285,15 @@ Napi::Value NodeConnection::QueryAsync(const Napi::CallbackInfo& info) {
     auto statement = info[0].As<Napi::String>().Utf8Value();
     auto nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[1].As<Napi::Object>());
     auto callback = info[2].As<Napi::Function>();
-    auto asyncWorker = new ConnectionQueryAsyncWorker(callback, connection, database, statement,
-        nodeQueryResult, info[3]);
-    asyncWorker->Queue();
+    try {
+        auto& conn = GetConnection();
+        AttachQueryResult(nodeQueryResult);
+        auto asyncWorker = new ConnectionQueryAsyncWorker(callback, conn, database, handle,
+            statement, nodeQueryResult, info[3]);
+        asyncWorker->Queue();
+    } catch (const std::exception& exc) {
+        Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
+    }
     return info.Env().Undefined();
 }
 
@@ -254,9 +304,15 @@ Napi::Value NodeConnection::QueryArrowAsync(const Napi::CallbackInfo& info) {
     auto chunkSize = info[1].As<Napi::Number>().Int64Value();
     auto nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[2].As<Napi::Object>());
     auto callback = info[3].As<Napi::Function>();
-    auto asyncWorker = new ConnectionQueryArrowAsyncWorker(callback, connection, database,
-        statement, chunkSize, nodeQueryResult);
-    asyncWorker->Queue();
+    try {
+        auto& conn = GetConnection();
+        AttachQueryResult(nodeQueryResult);
+        auto asyncWorker = new ConnectionQueryArrowAsyncWorker(callback, conn, database, handle,
+            statement, chunkSize, nodeQueryResult);
+        asyncWorker->Queue();
+    } catch (const std::exception& exc) {
+        Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
+    }
     return info.Env().Undefined();
 }
 
@@ -267,11 +323,13 @@ Napi::Value NodeConnection::QueryArrowSync(const Napi::CallbackInfo& info) {
     auto chunkSize = info[1].As<Napi::Number>().Int64Value();
     auto nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[2].As<Napi::Object>());
     try {
-        auto result = connection->queryAsArrow(statement, chunkSize);
+        auto& conn = GetConnection();
+        auto result = conn->queryAsArrow(statement, chunkSize);
         if (!result->isSuccess()) {
             Napi::Error::New(env, result->getErrorMessage()).ThrowAsJavaScriptException();
         }
-        nodeQueryResult->AdoptQueryResult(std::move(result), connection, database);
+        AttachQueryResult(nodeQueryResult);
+        nodeQueryResult->AdoptQueryResult(std::move(result), conn, database);
     } catch (const std::exception& exc) {
         Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();
     }
@@ -286,8 +344,9 @@ Napi::Value NodeConnection::CreateArrowTableSync(const Napi::CallbackInfo& info)
     auto numArrays = ValidateArrayCount(info[3], "numArrays");
     auto nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[4].As<Napi::Object>());
     try {
-        auto result = riag::ArrowTableSupport::createViewFromArrowTable(*connection, tableName,
+        auto result = riag::ArrowTableSupport::createViewFromArrowTable(*GetConnection(), tableName,
             TakeArrowSchema(schema), TakeArrowArrays(info[2], numArrays));
+        AttachQueryResult(nodeQueryResult);
         AdoptArrowQueryResult(env, nodeQueryResult, std::move(result.queryResult), connection,
             database);
     } catch (const std::exception& exc) {
@@ -315,10 +374,11 @@ Napi::Value NodeConnection::CreateArrowRelTableSync(const Napi::CallbackInfo& in
             auto dstColName = info[9].As<Napi::String>().Utf8Value();
             auto nodeQueryResult =
                 Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[10].As<Napi::Object>());
-            auto result = riag::ArrowTableSupport::createRelTableFromArrowCSR(*connection,
+            auto result = riag::ArrowTableSupport::createRelTableFromArrowCSR(*GetConnection(),
                 tableName, srcTableName, dstTableName, TakeArrowSchema(indicesSchema),
                 TakeArrowArrays(info[4], numIndicesArrays), TakeArrowSchema(indptrSchema),
                 TakeArrowArrays(info[7], numIndptrArrays), dstColName);
+            AttachQueryResult(nodeQueryResult);
             AdoptArrowQueryResult(env, nodeQueryResult, std::move(result.queryResult), connection,
                 database);
         } else {
@@ -328,9 +388,10 @@ Napi::Value NodeConnection::CreateArrowRelTableSync(const Napi::CallbackInfo& in
             auto numArrays = ValidateArrayCount(info[5], "numArrays");
             auto nodeQueryResult =
                 Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[6].As<Napi::Object>());
-            auto result = riag::ArrowTableSupport::createRelTableFromArrowTable(*connection,
+            auto result = riag::ArrowTableSupport::createRelTableFromArrowTable(*GetConnection(),
                 tableName, srcTableName, dstTableName, TakeArrowSchema(schema),
                 TakeArrowArrays(info[4], numArrays));
+            AttachQueryResult(nodeQueryResult);
             AdoptArrowQueryResult(env, nodeQueryResult, std::move(result.queryResult), connection,
                 database);
         }
@@ -346,7 +407,8 @@ Napi::Value NodeConnection::DropArrowTableSync(const Napi::CallbackInfo& info) {
     auto tableName = info[0].As<Napi::String>().Utf8Value();
     auto nodeQueryResult = Napi::ObjectWrap<NodeQueryResult>::Unwrap(info[1].As<Napi::Object>());
     try {
-        auto result = riag::ArrowTableSupport::unregisterArrowTable(*connection, tableName);
+        auto result = riag::ArrowTableSupport::unregisterArrowTable(*GetConnection(), tableName);
+        AttachQueryResult(nodeQueryResult);
         AdoptArrowQueryResult(env, nodeQueryResult, std::move(result), connection, database);
     } catch (const std::exception& exc) {
         Napi::Error::New(env, std::string(exc.what())).ThrowAsJavaScriptException();

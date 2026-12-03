@@ -13,7 +13,12 @@ class NodePreparedStatement : public Napi::ObjectWrap<NodePreparedStatement> {
 public:
     static Napi::Object Init(Napi::Env env, Napi::Object exports);
     explicit NodePreparedStatement(const Napi::CallbackInfo& info);
-    ~NodePreparedStatement() override = default;
+    ~NodePreparedStatement() override;
+
+    // Called by the database's close(): the statement is unusable afterwards.
+    void ReleaseNative();
+    // The statement for an execution; throws if it is not prepared or its database is closed.
+    std::shared_ptr<PreparedStatement> GetPreparedStatement() const;
 
 private:
     Napi::Value InitAsync(const Napi::CallbackInfo& info);
@@ -26,6 +31,7 @@ private:
 private:
     std::shared_ptr<PreparedStatement> preparedStatement;
     std::shared_ptr<Connection> connection;
+    std::shared_ptr<NodeDatabaseHandle> handle;
     std::string queryString;
 };
 
@@ -33,7 +39,8 @@ class PreparedStatementInitAsyncWorker : public Napi::AsyncWorker {
 public:
     PreparedStatementInitAsyncWorker(Napi::Function& callback,
         NodePreparedStatement* nodePreparedStatement)
-        : AsyncWorker(callback), nodePreparedStatement(nodePreparedStatement) {}
+        : AsyncWorker(callback), nodePreparedStatement(nodePreparedStatement),
+          inFlight(nodePreparedStatement->handle) {}
 
     ~PreparedStatementInitAsyncWorker() override = default;
 
@@ -51,4 +58,5 @@ public:
 
 private:
     NodePreparedStatement* nodePreparedStatement;
+    NodeOperationInFlight inFlight;
 };

@@ -1,5 +1,11 @@
 #include "include/node_database.h"
 
+#include <stdexcept>
+
+#include "include/node_connection.h"
+#include "include/node_prepared_statement.h"
+#include "include/node_query_result.h"
+
 Napi::Object NodeDatabase::Init(Napi::Env env, Napi::Object exports) {
     Napi::HandleScope scope(env);
 
@@ -72,13 +78,53 @@ void NodeDatabase::InitCppDatabase() {
     if (checkpointThreshold >= 0) {
         systemConfig.checkpointThreshold = checkpointThreshold;
     }
-    this->database = std::make_shared<Database>(databasePath, systemConfig);
+    handle->database = std::make_shared<Database>(databasePath, systemConfig);
 }
 
-void NodeDatabase::Close(const Napi::CallbackInfo& info) {
+// close(wait): destroys the database's connections, query results and prepared statements, then
+// the database, and returns true. While an operation on the database is in flight, it returns
+// false once close() has started (wait), so that the caller retries after the operation, and
+// throws otherwise.
+Napi::Value NodeDatabase::Close(const Napi::CallbackInfo& info) {
     Napi::Env env = info.Env();
     Napi::HandleScope scope(env);
+    auto wait = info.Length() > 0 && info[0].ToBoolean().Value();
+    if (handle->operationsInFlight > 0) {
+        if (!wait) {
+            Napi::Error::New(env, "Cannot close the database while a query or another operation on "
+                                  "it is in progress; await close() instead.")
+                .ThrowAsJavaScriptException();
+            return env.Undefined();
+        }
+        handle->closing = true;
+        return Napi::Boolean::New(env, false);
+    }
+    handle->close();
+    return Napi::Boolean::New(env, true);
+}
+
+void NodeDatabaseHandle::close() {
+    closing = true;
+    // Results and prepared statements first: they use their connection's context.
+    for (auto* queryResult : queryResults) {
+        queryResult->ReleaseNative();
+    }
+    queryResults.clear();
+    for (auto* preparedStatement : preparedStatements) {
+        preparedStatement->ReleaseNative();
+    }
+    preparedStatements.clear();
+    for (auto* connection : connections) {
+        connection->ReleaseNative();
+    }
+    connections.clear();
     database.reset();
+}
+
+void ThrowIfDatabaseClosing(const std::shared_ptr<NodeDatabaseHandle>& handle) {
+    if (handle != nullptr && handle->closing) {
+        throw std::runtime_error("Database is closed.");
+    }
 }
 
 Napi::Value NodeDatabase::GetVersion(const Napi::CallbackInfo& info) {
